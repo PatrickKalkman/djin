@@ -11,6 +11,17 @@ from loguru import logger
 
 from djin.common.errors import AzureDevOpsError
 
+# States in which an item is being worked on. Approved is left out: it is backlog that has
+# been accepted and not started.
+IN_PROGRESS_STATES = ("In Progress", "Committed", "Active", "Resolved", "Doing")
+
+# States an item reaches when its work is finished. Ready for test counts, because the
+# work ends there and someone else sets Done after testing.
+FINISHED_STATES = ("Done", "Ready for test", "Closed")
+
+# Types that group other items and are not worked on themselves.
+CONTAINER_TYPES = ("Epic", "Feature")
+
 
 def _get_ado_headers() -> Dict[str, str]:
     """Build HTTP headers with PAT-based Basic auth."""
@@ -37,6 +48,11 @@ def _next_day(date_str: str) -> str:
 
     dt = datetime.strptime(date_str, "%Y-%m-%d")
     return (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _quoted(values: tuple[str, ...]) -> str:
+    """Write values as the comma-separated quoted list a WIQL IN clause takes."""
+    return ", ".join(f"'{value}'" for value in values)
 
 
 def _execute_wiql(base_url: str, headers: Dict[str, str], wiql_query: str) -> List[int]:
@@ -104,42 +120,44 @@ def get_worked_on_items(org: str, project: str, date_str: str, key_prefix: str =
     headers = _get_ado_headers()
     base_url = f"https://dev.azure.com/{org}/{project}"
 
-    # Query A: items assigned to me, changed on target date, not in "New" state
-    changed_query = (
+    end_of_date = f"{date_str}T23:59:59Z"
+
+    # Both queries read the items as they stood at the end of the date (ASOF), so a state an
+    # item moved to afterwards does not change what a past date answers.
+
+    # Query A: items whose state moved to a finished one on the target date. An edit that
+    # leaves the state alone, such as a comment from someone else, does not count as work.
+    finished_query = (
         "SELECT [System.Id] FROM WorkItems "
         "WHERE [System.AssignedTo] = @Me "
         "AND [System.TeamProject] = @project "
-        f"AND [System.ChangedDate] >= '{date_str}' "
-        f"AND [System.ChangedDate] < '{_next_day(date_str)}' "
-        "AND [System.State] <> 'New' "
-        "AND [System.WorkItemType] <> 'Epic' "
-        "ORDER BY [System.ChangedDate] DESC"
+        f"AND [Microsoft.VSTS.Common.StateChangeDate] >= '{date_str}' "
+        f"AND [Microsoft.VSTS.Common.StateChangeDate] < '{_next_day(date_str)}' "
+        f"AND [System.State] IN ({_quoted(FINISHED_STATES)}) "
+        f"AND [System.WorkItemType] NOT IN ({_quoted(CONTAINER_TYPES)}) "
+        f"ASOF '{end_of_date}'"
     )
 
     logger.info(f"Executing WIQL queries against {org}/{project} for date {date_str}")
-    changed_ids = _execute_wiql(base_url, headers, changed_query)
-    logger.info(f"Query A (changed on date): {len(changed_ids)} work items")
+    finished_ids = _execute_wiql(base_url, headers, finished_query)
+    logger.info(f"Query A (finished on date): {len(finished_ids)} work items")
 
-    # Query B: items that were in active states at end of target date (ASOF)
-    asof_ids: List[int] = []
-    try:
-        asof_query = (
-            "SELECT [System.Id] FROM WorkItems "
-            "WHERE [System.AssignedTo] = @Me "
-            "AND [System.TeamProject] = @project "
-            "AND [System.State] IN ('In Progress', 'Committed', 'Active', 'Resolved', 'Approved', 'Doing') "
-            "AND [System.WorkItemType] <> 'Epic' "
-            f"ASOF '{date_str}T23:59:59Z'"
-        )
-        asof_ids = _execute_wiql(base_url, headers, asof_query)
-        logger.info(f"Query B (active via ASOF): {len(asof_ids)} work items")
-    except AzureDevOpsError:
-        logger.warning("ASOF query failed, falling back to ChangedDate-only results")
+    # Query B: items that were in progress at the end of the target date.
+    in_progress_query = (
+        "SELECT [System.Id] FROM WorkItems "
+        "WHERE [System.AssignedTo] = @Me "
+        "AND [System.TeamProject] = @project "
+        f"AND [System.State] IN ({_quoted(IN_PROGRESS_STATES)}) "
+        f"AND [System.WorkItemType] NOT IN ({_quoted(CONTAINER_TYPES)}) "
+        f"ASOF '{end_of_date}'"
+    )
+    in_progress_ids = _execute_wiql(base_url, headers, in_progress_query)
+    logger.info(f"Query B (in progress at end of date): {len(in_progress_ids)} work items")
 
-    # Combine and deduplicate, preserving order (changed-on-date first)
+    # Combine and deduplicate, preserving order (finished-on-date first)
     seen: set[int] = set()
     all_ids: List[int] = []
-    for wid in changed_ids + asof_ids:
+    for wid in finished_ids + in_progress_ids:
         if wid not in seen:
             seen.add(wid)
             all_ids.append(wid)
