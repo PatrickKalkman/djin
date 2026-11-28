@@ -146,7 +146,7 @@ def work_summary_command(args: List[str]) -> bool:
 def register_time_command(args: List[str]) -> bool:
     """Register time with an auto-generated work summary.
 
-    Usage: /register-time [YYYY-MM-DD] <AION|LG> [hours] [["manual task", ...]]
+    Usage: /register-time [YYYY-MM-DD] <customer> [hours] [["manual task", ...]]
 
     Manual task descriptions are merged with the tasks fetched from Jira/ADO before
     the summary is generated, so hours can be registered even when no tasks are found.

@@ -84,7 +84,7 @@ def get_current_user(org: str) -> Dict[str, str]:
     }
 
 
-def get_worked_on_items(org: str, project: str, date_str: str) -> List[Dict[str, Any]]:
+def get_worked_on_items(org: str, project: str, date_str: str, key_prefix: str = "DA") -> List[Dict[str, Any]]:
     """
     Fetch work items assigned to the authenticated user that were active on the given date.
 
@@ -92,6 +92,7 @@ def get_worked_on_items(org: str, project: str, date_str: str) -> List[Dict[str,
         org: Azure DevOps organization name.
         project: Azure DevOps project name.
         date_str: Date in YYYY-MM-DD format.
+        key_prefix: Prefix for the normalized work item key (e.g. "DA-123").
 
     Returns:
         List of normalized task dicts with keys: key, summary, status, type, priority,
@@ -107,6 +108,7 @@ def get_worked_on_items(org: str, project: str, date_str: str) -> List[Dict[str,
     changed_query = (
         "SELECT [System.Id] FROM WorkItems "
         "WHERE [System.AssignedTo] = @Me "
+        "AND [System.TeamProject] = @project "
         f"AND [System.ChangedDate] >= '{date_str}' "
         f"AND [System.ChangedDate] < '{_next_day(date_str)}' "
         "AND [System.State] <> 'New' "
@@ -124,6 +126,7 @@ def get_worked_on_items(org: str, project: str, date_str: str) -> List[Dict[str,
         asof_query = (
             "SELECT [System.Id] FROM WorkItems "
             "WHERE [System.AssignedTo] = @Me "
+            "AND [System.TeamProject] = @project "
             "AND [System.State] IN ('In Progress', 'Committed', 'Active', 'Resolved', 'Approved', 'Doing') "
             "AND [System.WorkItemType] <> 'Epic' "
             f"ASOF '{date_str}T23:59:59Z'"
@@ -175,17 +178,17 @@ def get_worked_on_items(org: str, project: str, date_str: str) -> List[Dict[str,
     raw_items = batch_response.json().get("value", [])
     logger.info(f"Fetched details for {len(raw_items)} work items")
 
-    return [_normalize_work_item(item) for item in raw_items]
+    return [_normalize_work_item(item, key_prefix) for item in raw_items]
 
 
-def _normalize_work_item(item: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_work_item(item: Dict[str, Any], key_prefix: str = "DA") -> Dict[str, Any]:
     """Convert an ADO work item response into the normalized task dict format."""
     fields = item.get("fields", {})
     item_id = item.get("id", fields.get("System.Id", 0))
     assigned_to = fields.get("System.AssignedTo", {})
 
     return {
-        "key": f"DA-{item_id}",
+        "key": f"{key_prefix}-{item_id}",
         "summary": fields.get("System.Title", ""),
         "status": fields.get("System.State", ""),
         "type": fields.get("System.WorkItemType", ""),

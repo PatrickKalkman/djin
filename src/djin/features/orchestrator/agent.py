@@ -23,6 +23,14 @@ CUSTOMERS = {
         "moneymonk_project": "LLM Project",
         "ado_org": "hoogendoorn-growthmanagement",
         "ado_project": "DataAnalytics",
+        "ado_key_prefix": "DA",
+    },
+    "HG": {
+        "task_source": "ado",
+        "moneymonk_project": "FieldFlow",
+        "ado_org": "hoogendoorn-growthmanagement",
+        "ado_project": "Fieldflow",
+        "ado_key_prefix": "FF",
     },
 }
 
@@ -120,6 +128,7 @@ class OrchestratorAgent:
                 org=config["ado_org"],
                 project=config["ado_project"],
                 date_str=date_str or datetime.now().strftime("%Y-%m-%d"),
+                key_prefix=config.get("ado_key_prefix", "DA"),
             )
 
         raise DjinError(f"Unknown task source '{config['task_source']}' for customer '{customer}'")
