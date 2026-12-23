@@ -15,6 +15,7 @@ class RegisterHoursState(BaseModel):
     description: str = ""
     hours: Optional[float] = None
     project_name: str = ""
+    client_name: Optional[str] = None
     validation_errors: List[str] = Field(default_factory=list)
     registration_successful: bool = False
     registration_message: str = ""

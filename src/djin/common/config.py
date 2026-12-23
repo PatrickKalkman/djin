@@ -23,7 +23,6 @@ DEFAULT_CONFIG = {
         "api_token": "",
     },
     "moneymonk": {
-        "url": "https://moneymonk.com",
         "username": "",
         "password": "",
         "totp_secret": "",

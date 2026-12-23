@@ -28,6 +28,7 @@ CUSTOMERS = {
     "HG": {
         "task_source": "ado",
         "moneymonk_project": "FieldFlow",
+        "moneymonk_client": "Hoogendoorn Growth Management",
         "ado_org": "hoogendoorn-growthmanagement",
         "ado_project": "Fieldflow",
         "ado_key_prefix": "FF",
@@ -263,6 +264,7 @@ class OrchestratorAgent:
             description=description,
             hours=str(hours),
             project_name=CUSTOMERS[customer]["moneymonk_project"],
+            client_name=CUSTOMERS[customer].get("moneymonk_client"),
         )
 
         success = registration_result.get("registration_successful", False)

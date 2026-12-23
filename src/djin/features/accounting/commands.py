@@ -37,13 +37,13 @@ def login_command(args: List[str]) -> bool:
     
     # --- Execute Playwright Action ---
     console.print(f"[cyan]Opening browser and logging into MoneyMonk (headless={headless})...[/cyan]")
-    console.print("[cyan]Press Ctrl+C in the terminal when you're done to close the browser.[/cyan]")
+    console.print("[cyan]Close the browser when you're done, or press Ctrl+C in the terminal.[/cyan]")
     
     try:
         success = login_to_moneymonk(headless=headless)
         
         if success:
-            console.print("[green]Successfully logged into MoneyMonk.[/green]")
+            console.print("[green]MoneyMonk browser closed.[/green]")
             return True
         else:
             console.print("[red]Login failed (function returned False).[/red]")

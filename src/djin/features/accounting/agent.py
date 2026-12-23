@@ -39,7 +39,12 @@ class AccountingAgent:
             }
 
     def process_register_hours_request(
-        self, date: str, description: str, hours: str, project_name: str = "AION Titan Streaming Platform Development"
+        self,
+        date: str,
+        description: str,
+        hours: str,
+        project_name: str = "AION Titan Streaming Platform Development",
+        client_name: str | None = None,
     ) -> Dict[str, Any]:
         """
         Process a request to register hours.
@@ -49,6 +54,7 @@ class AccountingAgent:
             description: Description of the work.
             hours: Hours worked (as a string, will be validated in workflow).
             project_name: The MoneyMonk project to register hours against.
+            client_name: The client of the project, for a project name that several clients have.
 
         Returns:
             Dict containing formatted output, errors, and success status.
@@ -60,6 +66,7 @@ class AccountingAgent:
             "description": description,
             "hours": hours,
             "project_name": project_name,
+            "client_name": client_name,
             "validation_errors": [],
             "registration_successful": False,
             "registration_message": "",

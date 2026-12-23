@@ -3,237 +3,237 @@ ABOUTME: Playwright-based client for automating MoneyMonk time registration.
 ABOUTME: Handles login (with TOTP) and hour entry form submission via browser automation.
 """
 
-import contextlib  # Use contextlib for managing Playwright instance
-from pathlib import Path  # Import Path for handling file paths
+import contextlib
+import os
+import signal
+from collections.abc import Iterator
+from datetime import datetime
+from urllib.parse import urlparse
 
-import keyring  # Import keyring
+import keyring
 import pyotp
-from loguru import logger  # Import Loguru logger
+from loguru import logger
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page, StorageState, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import sync_playwright
 
-from djin.common.config import SERVICE_NAME, load_config  # Import SERVICE_NAME and load_config
-from djin.common.errors import ConfigurationError, MoneyMonkError  # Import custom errors
+from djin.common.config import SERVICE_NAME, load_config
+from djin.common.errors import LOG_DIR, ConfigurationError, MoneyMonkError
 
-# --- Helper Functions ---
+# The only site the credentials may be entered on.
+MONEYMONK_HOST = "app.moneymonk.nl"
 
-# Timeout for Playwright operations (in milliseconds)
-DEFAULT_TIMEOUT = 30 * 1000  # 30 seconds
+# Goes to the dashboard, or to the login form when not logged in. The login page itself shows
+# its form for a moment with a valid session too, so it cannot tell whether a login is needed.
+START_URL = f"https://{MONEYMONK_HOST}/"
+
+# How long to wait for the page to show what is expected next (in milliseconds)
+DEFAULT_TIMEOUT = 15 * 1000
+
+SCREENSHOT_DIR = LOG_DIR / "logs"
+
+EMAIL_INPUT = "#email"
+TOTP_INPUT = "#tfaCode"
+BUTTON = "button[data-testid='button']"
+MENU_LINK = "a[href*='/administrations/']"  # Only there when logged in
+TIME_INPUT = "input#time"
+DESCRIPTION_INPUT = "input#description"
+ADD_BUTTON = f"{BUTTON}:has-text('Toevoegen')"
+
+# The cookies of the last login, used by every browser djin opens until it quits. MoneyMonk
+# blocks the account after about five logins in five minutes. They are kept in memory only,
+# because they give access to the bookkeeping.
+_session: StorageState | None = None
 
 
-def _get_moneymonk_credentials():
-    """Loads MoneyMonk credentials from config and keyring."""
-    import os
-
-    # First try to get credentials from environment variables
-    env_url = os.environ.get("LOGIN_URL")
-    env_username = os.environ.get("EMAIL")
-    env_password = os.environ.get("PASSWORD")
-    env_totp = os.environ.get("TOTP_SECRET")
-
-    # If all environment variables are present, use them
-    if env_url and env_username and env_password and env_totp:
-        logger.info("Using credentials from environment variables")
-        return {"url": env_url, "username": env_username, "password": env_password, "totp_secret": env_totp}
-
-    # Otherwise, fall back to config and keyring
-    logger.info("Some credentials missing from environment, falling back to config and keyring")
-    config = load_config()
+def _get_moneymonk_credentials() -> dict[str, str]:
+    """Loads MoneyMonk credentials from the environment, or else from config and keyring."""
+    config = load_config()  # Also loads the .env files into the environment
     mm_config = config.get("moneymonk", {})
 
-    # Use environment variables if available, otherwise use config values
-    url = env_url or mm_config.get("url")
-    username = env_username or mm_config.get("username")
+    username = os.environ.get("EMAIL") or mm_config.get("username")
+    if not username:
+        raise ConfigurationError("MoneyMonk username not configured. Please run 'djin --setup' or edit config.")
 
-    if not url or not username:
-        raise ConfigurationError("MoneyMonk URL or username not configured. Please run 'djin --setup' or edit config.")
-
-    # --- Secret Handling (Password & TOTP) ---
-    # Use keyring to retrieve secrets, consistent with config.py
-    logger.debug(f"Attempting to retrieve secrets for user '{username}' from keyring service '{SERVICE_NAME}'")
-
-    # Construct keyring usernames based on the pattern in config.py
-    # Assumes password handling is added to config.py setup
-    password_key = f"moneymonk_password_{username}"  # Key used in config setup
-    totp_key = f"moneymonk_totp_{username}"  # Key used in config setup
-
-    password = keyring.get_password(SERVICE_NAME, password_key)
-    totp_secret = keyring.get_password(SERVICE_NAME, totp_key)
-
+    # Keys as used in config setup
+    password = os.environ.get("PASSWORD") or keyring.get_password(SERVICE_NAME, f"moneymonk_password_{username}")
     if not password:
-        logger.error(
-            f"MoneyMonk password not found in keyring for key '{password_key}' under service '{SERVICE_NAME}'."
-        )
         raise ConfigurationError("MoneyMonk password not found in keyring. Please run 'djin --setup' to configure it.")
+    totp_secret = os.environ.get("TOTP_SECRET") or keyring.get_password(SERVICE_NAME, f"moneymonk_totp_{username}")
     if not totp_secret:
-        logger.error(f"MoneyMonk TOTP secret not found in keyring for key '{totp_key}' under service '{SERVICE_NAME}'.")
         raise ConfigurationError(
             "MoneyMonk TOTP secret not found in keyring. Please run 'djin --setup' to configure it."
         )
-    else:
-        logger.debug("Successfully retrieved password and TOTP secret from keyring.")
-    # --- End Secret Handling ---
 
-    return {"url": url, "username": username, "password": password, "totp_secret": totp_secret}
+    return {"username": username, "password": password, "totp_secret": totp_secret}
 
 
-# --- Context Manager for Playwright ---
+def _is_moneymonk(url: str) -> bool:
+    parts = urlparse(url)
+    return parts.scheme == "https" and parts.hostname == MONEYMONK_HOST
 
 
 @contextlib.contextmanager
-def playwright_context(headless=False):
-    """Provides a Playwright browser context."""
-    pw = None
-    browser = None
-    context = None
-    page = None
-    try:
-        pw = sync_playwright().start()
-        # Launch Chromium by default. Can be configured later.
-        browser = pw.chromium.launch(headless=headless)
-        context = browser.new_context()
-        page = context.new_page()
-        page.set_default_timeout(DEFAULT_TIMEOUT)  # Set default timeout for operations
-        logger.info(f"Playwright browser launched (headless={headless}).")
-        yield page
-    except PlaywrightError as e:
-        logger.error(f"Playwright setup failed: {e}")
-        raise MoneyMonkError(f"Failed to initialize Playwright browser: {e}")
-    finally:
-        if page:
-            try:
-                page.close()
-            except PlaywrightError as e:
-                logger.warning(f"Error closing Playwright page: {e}")
-        if context:
-            try:
-                context.close()
-            except PlaywrightError as e:
-                logger.warning(f"Error closing Playwright context: {e}")
-        if browser:
-            try:
-                browser.close()
-            except PlaywrightError as e:
-                logger.warning(f"Error closing Playwright browser: {e}")
-        if pw:
-            try:
-                pw.stop()
-                logger.info("Playwright stopped.")
-            except Exception as e:  # Catch broader exceptions on stop
-                logger.warning(f"Error stopping Playwright: {e}")
-
-
-def login_to_moneymonk(headless=False) -> bool:
+def _interrupt_after_browser() -> Iterator[None]:
     """
-    Opens browser and logs into MoneyMonk using Playwright.
-    
+    Raise the KeyboardInterrupt of a Ctrl+C once the browser is gone.
+
+    Raised right away, it would land inside Playwright's event loop, and Playwright then
+    waits forever. Ctrl+C in a terminal ends the browser too, which ends any waiting.
+    """
+    interrupted = False
+
+    def remember(signum: int, frame: object) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, remember)
+    try:
+        yield
+    except Exception as e:
+        if interrupted:
+            raise KeyboardInterrupt from e
+        raise
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+@contextlib.contextmanager
+def playwright_context(headless: bool = False) -> Iterator[Page]:
+    """Provides a page in a new browser, logged in when there was a login before."""
+    with _interrupt_after_browser(), sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(headless=headless)
+        except PlaywrightError as e:
+            logger.error(f"Playwright setup failed: {e}")
+            raise MoneyMonkError(f"Failed to initialize Playwright browser: {e}") from e
+        logger.info(f"Playwright browser launched (headless={headless}).")
+        try:
+            page = browser.new_context(storage_state=_session).new_page()
+            page.set_default_timeout(DEFAULT_TIMEOUT)
+            yield page
+        finally:
+            # The browser can be gone already, closed by hand or by Ctrl+C. Playwright reports
+            # the loss of its driver as a plain Exception.
+            with contextlib.suppress(Exception):
+                browser.close()
+
+
+@contextlib.contextmanager
+def _browser_errors(action: str) -> Iterator[None]:
+    """Raise whatever goes wrong in the browser during an action as a MoneyMonkError."""
+    try:
+        yield
+    except (ConfigurationError, MoneyMonkError) as e:
+        logger.error(f"MoneyMonk {action} failed: {e}")
+        raise
+    except PlaywrightError as e:
+        logger.error(f"A Playwright error occurred during {action}: {e}")
+        raise MoneyMonkError(f"A browser automation error occurred during {action}: {e}") from e
+
+
+@contextlib.contextmanager
+def _expecting(page: Page, message: str, screenshot: str) -> Iterator[None]:
+    """Raise a MoneyMonkError with this message when the page does not show what is waited for."""
+    try:
+        yield
+    except PlaywrightTimeoutError as e:
+        logger.error(f"{message} {e}")
+        raise MoneyMonkError(f"{message} Screenshot: {_screenshot(page, screenshot)}") from e
+
+
+def _screenshot(page: Page, name: str) -> str:
+    path = SCREENSHOT_DIR / f"{name}.png"
+    page.screenshot(path=str(path))  # Creates the directory when needed
+    logger.debug(f"Screenshot saved to: {path}")
+    return str(path)
+
+
+def _open_page(page: Page, url: str, ready: str, credentials: dict[str, str]) -> None:
+    """Open a MoneyMonk page, logging in only when MoneyMonk asks for it."""
+    with _expecting(page, "MoneyMonk did not open.", "page_not_opened"):
+        page.goto(url)
+        page.locator(f"{ready}, {EMAIL_INPUT}").first.wait_for()
+    if page.locator(EMAIL_INPUT).is_visible():
+        _log_in(page, credentials)
+        with _expecting(page, "MoneyMonk did not open after the login.", "page_not_opened"):
+            page.goto(url)  # The login does not return to the date that was asked for
+            page.locator(ready).first.wait_for()
+    else:
+        logger.info("Already logged in, using the session of the last login.")
+
+
+def _log_in(page: Page, credentials: dict[str, str]) -> None:
+    """Log in on the login form that the page shows, and keep the session."""
+    global _session
+
+    if not _is_moneymonk(page.url):
+        raise MoneyMonkError(f"The login form is on '{page.url}', not on {MONEYMONK_HOST}. Nothing was entered.")
+
+    logger.info("Logging in...")
+    with _expecting(page, "Login failed. MoneyMonk does not ask for the TOTP code.", "login_failure"):
+        page.fill(EMAIL_INPUT, credentials["username"])
+        page.fill("#password", credentials["password"])
+        page.click(BUTTON)
+        blocked = page.get_by_text("geblokkeerd")
+        page.locator(TOTP_INPUT).or_(blocked).first.wait_for()
+    if blocked.first.is_visible():
+        _screenshot(page, "login_failure")
+        raise MoneyMonkError("MoneyMonk blocked the account after too many logins. Try again in 5 minutes.")
+
+    with _expecting(page, "Login failed. MoneyMonk does not accept the TOTP code.", "login_failure"):
+        page.fill(TOTP_INPUT, pyotp.TOTP(credentials["totp_secret"]).now())
+        page.click(BUTTON)
+        page.locator(MENU_LINK).first.wait_for()
+
+    _session = page.context.storage_state()
+    logger.info("Login successful.")
+
+
+def login_to_moneymonk(headless: bool = False) -> bool:
+    """
+    Opens a browser that is logged into MoneyMonk, and waits until it is closed.
+
     Args:
         headless: Run the browser in headless mode (default False).
-        
+
     Returns:
-        True if login was successful.
-        
+        True when the window was closed, or Ctrl+C was pressed.
+
     Raises:
         ConfigurationError: If credentials are not configured.
         MoneyMonkError: If login fails due to Playwright or website issues.
     """
-    logger.info(f"Attempting to login to MoneyMonk via Playwright (headless={headless})...")
-    import os
-    
-    try:
-        # --- Get Configuration ---
-        # Try to get credentials from environment variables first
-        email = os.environ.get("EMAIL")
-        password = os.environ.get("PASSWORD")
-        totp_secret = os.environ.get("TOTP_SECRET")
-        login_url = os.environ.get("LOGIN_URL")
-        
-        # If any login creds are missing, fall back to keyring
-        if not all([email, password, totp_secret, login_url]):
-            logger.info("Some login credentials missing from environment, falling back to config/keyring")
-            creds = _get_moneymonk_credentials()
-            email = email or creds["username"]
-            password = password or creds["password"]
-            totp_secret = totp_secret or creds["totp_secret"]
-            login_url = login_url or creds["url"]
-            
-        # --- Start Playwright ---
+    with contextlib.suppress(KeyboardInterrupt), _browser_errors("login"):
+        credentials = _get_moneymonk_credentials()
         with playwright_context(headless=headless) as page:
-            # --- 1. Login ---
-            logger.info(f"Logging into {login_url}...")
-            page.goto(login_url)
-            page.wait_for_timeout(2000)
-            
-            logger.debug("Entering credentials...")
-            page.fill("#email", email)
-            page.fill("#password", password)
-            
-            logger.debug("Clicking login button...")
-            page.click("button[data-testid='button']")
-            page.wait_for_timeout(2000)
-            
-            # Handle TOTP if needed
-            totp_selector = "#tfaCode"  # Use #tfaCode instead of #code
-            if page.is_visible(totp_selector):
-                logger.info("TOTP code entry required.")
-                totp_code = pyotp.TOTP(totp_secret).now()
-                logger.info(f"Generated TOTP code: {totp_code}")
-                page.fill(totp_selector, totp_code)
-                logger.debug("Clicking submit button after TOTP...")
-                page.click("button[data-testid='button']")
-                page.wait_for_timeout(2000)
-            else:
-                logger.info("TOTP code entry not required.")
-                
-            # Check if login was successful
-            if page.is_visible("#email") or page.is_visible("#password") or page.is_visible(totp_selector):
-                error_msg = "Login failed. Still on login or TOTP screen."
-                logger.error(error_msg)
-                screenshot_path = Path("~/.Djin/logs/login_failure.png").expanduser()
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(screenshot_path))
-                logger.error(f"Screenshot saved to: {screenshot_path}")
-                raise MoneyMonkError(error_msg)
-                
-            logger.info("Login successful.")
-            
-            # Keep the browser open for the user to interact with
-            logger.info("Browser is now open and logged in. Press Ctrl+C in the terminal to close it.")
-            try:
-                # Wait indefinitely until user interrupts with Ctrl+C
-                while True:
-                    page.wait_for_timeout(1000)  # Check every second
-            except KeyboardInterrupt:
-                logger.info("User interrupted. Closing browser.")
-                
-            return True
-            
-    except (ConfigurationError, MoneyMonkError) as e:
-        logger.error(f"MoneyMonk login failed: {e}")
-        raise  # Re-raise specific errors
-    except PlaywrightTimeoutError as e:
-        logger.error(f"Playwright operation timed out during login: {e}")
-        raise MoneyMonkError(f"Operation timed out during login: {e}")  # Wrap as MoneyMonkError
-    except PlaywrightError as e:
-        logger.error(f"A Playwright error occurred during login: {e}")
-        raise MoneyMonkError(f"A browser automation error occurred during login: {e}")  # Wrap as MoneyMonkError
-    except Exception as e:
-        logger.error(f"An unexpected error occurred during login: {e}", exc_info=True)
-        raise MoneyMonkError(f"An unexpected error during login: {str(e)}")  # Wrap as MoneyMonkError
+            _open_page(page, START_URL, MENU_LINK, credentials)
+            logger.info("Browser is now open and logged in. Close it, or press Ctrl+C in the terminal.")
+            while not page.is_closed():
+                try:
+                    page.wait_for_timeout(500)
+                except PlaywrightError:
+                    break  # The window was closed during the wait
+    return True
 
 
 def register_hours_on_website(
-    date: str, description: str, hours: float, project_name: str = "AION Titan Streaming Platform Development", headless=True
+    date: str,
+    description: str,
+    hours: float,
+    project_name: str = "AION Titan Streaming Platform Development",
+    client_name: str | None = None,
+    headless: bool = True,
 ) -> bool:
     """
-    Logs into MoneyMonk and registers hours using Playwright.
+    Registers hours on MoneyMonk using Playwright, logging in when needed.
 
     Args:
         date: The date for the hour registration (YYYY-MM-DD).
         description: The description of the work performed.
         hours: The number of hours to register.
-        project_name: The MoneyMonk project to register hours against.
+        project_name: The MoneyMonk project to register hours against, or a part of its name.
+        client_name: The client of the project, for a project name that several clients have.
         headless: Run the browser in headless mode (default True).
 
     Returns:
@@ -244,269 +244,61 @@ def register_hours_on_website(
         MoneyMonkError: If login or registration fails due to Playwright or website issues.
     """
     logger.info(f"Attempting to register {hours} hours for {date} via Playwright (headless={headless})...")
-    import os
-    from datetime import datetime
 
-    try:
-        # --- Get Configuration ---
-        # Try to get credentials and URLs from environment variables first
-        email = os.environ.get("EMAIL")
-        password = os.environ.get("PASSWORD")
-        totp_secret = os.environ.get("TOTP_SECRET")
-        login_url = os.environ.get("LOGIN_URL")
+    with _browser_errors("hour registration"):
+        credentials = _get_moneymonk_credentials()
         base_time_entry_url = os.environ.get("BASE_TIME_ENTRY_URL")
-
-        # If any login creds are missing, fall back to keyring
-        if not all([email, password, totp_secret, login_url]):
-            logger.info("Some login credentials missing from environment, falling back to config/keyring")
-            creds = _get_moneymonk_credentials()
-            email = email or creds["username"]
-            password = password or creds["password"]
-            totp_secret = totp_secret or creds["totp_secret"]
-            login_url = login_url or creds["url"]
-
-        # Check for base time entry URL (required)
         if not base_time_entry_url:
             raise ConfigurationError("BASE_TIME_ENTRY_URL not set in environment. Please add it to your .env file.")
+        if not _is_moneymonk(base_time_entry_url):
+            raise ConfigurationError(f"BASE_TIME_ENTRY_URL is '{base_time_entry_url}', not on {START_URL}.")
 
-        # --- Start Playwright ---
+        entry_date = date if date else datetime.now().strftime("%Y-%m-%d")
         with playwright_context(headless=headless) as page:
-            # --- 1. Login ---
-            logger.info(f"Logging into {login_url}...")
-            page.goto(login_url)
-            page.wait_for_timeout(2000)
+            _open_page(page, f"{base_time_entry_url}?date={entry_date}", TIME_INPUT, credentials)
+            _fill_entry(page, description, hours, project_name, client_name)
+            _submit_entry(page, description)
+    return True
 
-            logger.debug("Entering credentials...")
-            page.fill("#email", email)
-            page.fill("#password", password)
 
-            logger.debug("Clicking login button...")
-            page.click("button[data-testid='button']")
-            page.wait_for_timeout(2000)
+def _fill_entry(page: Page, description: str, hours: float, project_name: str, client_name: str | None) -> None:
+    """Fill in the time entry form, and stop unless exactly one project matches."""
+    logger.debug(f"Filling hours: {hours}")
+    page.fill(TIME_INPUT, str(hours))
 
-            # Handle TOTP if needed
-            # Updated selector based on previous command's findings
-            totp_selector = "#tfaCode"  # Use #tfaCode instead of #code
-            if page.is_visible(totp_selector):
-                logger.info("TOTP code entry required.")
-                totp_code = pyotp.TOTP(totp_secret).now()
-                logger.info(f"Generated TOTP code: {totp_code}")
-                page.fill(totp_selector, totp_code)
-                logger.debug("Clicking submit button after TOTP...")
-                page.click("button[data-testid='button']")
-                page.wait_for_timeout(2000)
-            else:
-                logger.info("TOTP code entry not required.")
+    project = f"'{project_name}'" + (f" of '{client_name}'" if client_name else "")
+    logger.debug(f"Selecting project {project} from dropdown")
+    with _expecting(page, "The list of projects did not open.", "project_selection_failed"):
+        page.click("div.react-select__control >> nth=0")
+        options = page.locator("div[class*='react-select__option']")
+        options.first.wait_for()
+    matching = options.filter(has_text=project_name)
+    if client_name:
+        matching = matching.filter(has_text=client_name)
+    if matching.count() != 1:
+        found = f"matches {matching.count()} projects" if matching.count() else "was not found"
+        _screenshot(page, "project_selection_failed")
+        raise MoneyMonkError(f"Project {project} {found} in MoneyMonk. Nothing was registered.")
 
-            # Check if login was successful
-            if page.is_visible("#email") or page.is_visible("#password") or page.is_visible(totp_selector):
-                error_msg = "Login failed. Still on login or TOTP screen."
-                logger.error(error_msg)
-                screenshot_path = Path("~/.Djin/logs/login_failure.png").expanduser()
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(screenshot_path))
-                logger.error(f"Screenshot saved to: {screenshot_path}")
-                raise MoneyMonkError(error_msg)
+    with _expecting(page, f"Project {project} did not stay selected.", "project_selection_verification_failed"):
+        matching.click()
+        page.locator("div[class*='react-select__single-value']").filter(has_text=project_name).first.wait_for()
 
-            logger.info("Login successful.")
+    logger.debug(f"Filling description: {description}")
+    page.fill(DESCRIPTION_INPUT, description)
 
-            # --- 2. Navigate to Time Entry Page ---
-            entry_date = date if date else datetime.now().strftime("%Y-%m-%d")
-            registration_url = f"{base_time_entry_url}?date={entry_date}"
-            logger.debug(f"Navigating to time registration page: {registration_url}")
-            page.goto(registration_url)
-            page.wait_for_timeout(3000)  # Slightly longer wait for page load
 
-            # --- 3. Fill and Submit Time Entry Form ---
-            logger.info("Attempting to fill and submit time entry form...")
+def _submit_entry(page: Page, description: str) -> None:
+    """Add the entry, and check that MoneyMonk took it."""
+    _screenshot(page, "before_submit")
+    with _expecting(page, "The 'Toevoegen' button is missing or not active.", "submit_button_not_found"):
+        page.click(ADD_BUTTON)  # Waits until it is active, which is when the project's task has loaded
 
-            # Selectors based on correct implementation from login_command
-            add_entry_button = "button:has-text('Add time entry')"
-            # Modal selectors
-            time_input = "input#time"  # Selector for the time input field
-            desc_selector = "input#description"  # Selector for description (updated based on HTML)
-            project_dropdown_trigger = "div.react-select__control"
-            project_option_selector_base = 'div[class*="react-select__option"]'
-            specific_project_option_selector = (
-                f"{project_option_selector_base}:has-text('{project_name}')"
-            )
-            selected_project_value_selector = (
-                'div[class*="react-select__single-value"]'
-            )
-            submit_button_selector = "button[data-testid='button']:has-text('Toevoegen')"  # Submit button
+    # The button gets another text once the form is empty again.
+    message = "MoneyMonk did not confirm the entry. Check MoneyMonk before you register it again."
+    with _expecting(page, message, "submit_not_confirmed"):
+        page.locator(ADD_BUTTON).wait_for(state="hidden")
+        page.get_by_text(description).first.wait_for()
 
-            # Click "Add time entry" button to open the modal
-            if page.is_visible(add_entry_button):
-                logger.debug("Clicking 'Add time entry' button...")
-                page.click(add_entry_button)
-                page.wait_for_timeout(1000)  # Wait for modal animation
-            else:
-                logger.warning("'Add time entry' button not found. Assuming modal is already open or not needed.")
-                # Check if form fields are directly visible
-                if not page.is_visible(time_input):
-                    error_msg = "Cannot find 'Add time entry' button or time input field. Cannot proceed."
-                    logger.error(error_msg)
-                    screenshot_path = Path("~/.Djin/logs/add_entry_button_missing.png").expanduser()
-                    page.screenshot(path=str(screenshot_path))
-                    logger.error(f"Screenshot saved to: {screenshot_path}")
-                    raise MoneyMonkError(error_msg)
-
-            # Wait for modal form elements
-            try:
-                logger.debug("Waiting for form elements in modal...")
-                page.wait_for_selector(time_input, state="visible", timeout=5000)
-                page.wait_for_selector(desc_selector, state="visible", timeout=5000)
-                page.wait_for_selector(project_dropdown_trigger, state="visible", timeout=5000)
-
-                # Don't wait for submit button yet - it might not be visible until form is filled
-                logger.debug("Basic form elements found. Will check for submit button after filling form.")
-            except PlaywrightTimeoutError as e:
-                error_msg = f"Timeout waiting for basic form elements: {e}"
-                logger.error(error_msg)
-                screenshot_path = Path("~/.Djin/logs/modal_form_timeout.png").expanduser()
-                page.screenshot(path=str(screenshot_path))
-                logger.error(f"Screenshot saved to: {screenshot_path}")
-                raise MoneyMonkError(error_msg)
-
-            # 1. Fill hours first
-            logger.debug(f"Filling hours: {hours}")
-            page.fill(time_input, str(hours))
-            page.wait_for_timeout(300)  # Short wait after filling hours
-
-            # 2. Select project by name from dropdown
-            logger.debug(f"Selecting project '{project_name}' from dropdown")
-            page.click(project_dropdown_trigger)
-
-            logger.debug("Waiting for dropdown options to appear")
-            page.wait_for_selector(project_option_selector_base, state="visible", timeout=5000)
-            page.wait_for_timeout(500)
-
-            logger.debug(f"Clicking option matching '{project_name}'")
-            try:
-                page.click(specific_project_option_selector)
-            except PlaywrightError as e:
-                logger.error(f"Failed to select project '{project_name}': {e}")
-                screenshot_path = Path("~/.Djin/logs/project_selection_failed.png").expanduser()
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(screenshot_path))
-                raise MoneyMonkError(f"Project '{project_name}' not found in dropdown: {e}")
-
-            # Verify project selection
-            page.wait_for_timeout(500)
-            try:
-                page.wait_for_selector(
-                    f"{selected_project_value_selector}:has-text('{project_name}')", timeout=3000
-                )
-                selected_value = page.text_content(selected_project_value_selector, timeout=1000)
-                logger.info(f"Selected project verified: {selected_value}")
-            except PlaywrightTimeoutError:
-                selected_value_now = page.text_content(selected_project_value_selector, timeout=500)
-                logger.warning(
-                    f"Verification failed: expected '{project_name}', got '{selected_value_now}'"
-                )
-                screenshot_path = Path("~/.Djin/logs/project_selection_verification_failed.png").expanduser()
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(screenshot_path))
-
-            # 3. Now fill description (after project selection)
-            logger.debug(f"Filling description: {description}")
-            page.fill(desc_selector, description)
-            page.wait_for_timeout(300)  # Short wait after filling description
-
-            # Take screenshot before submission
-            screenshot_path = Path("~/.Djin/logs/before_submit.png").expanduser()
-            page.screenshot(path=str(screenshot_path))
-            logger.debug(f"Screenshot before submission saved to {screenshot_path}")
-
-            # Now wait for and click the submit button
-            # Try multiple selectors for the submit button in case the specific text varies
-            submit_button_selectors = [
-                "button[data-testid='button']:has-text('Toevoegen')",  # Original Dutch
-                "button[data-testid='button']:has-text('Add')",  # English alternative
-                "button[data-testid='button']",  # Any button with this test ID as fallback
-            ]
-
-            submit_button_found = False
-            for selector in submit_button_selectors:
-                try:
-                    logger.debug(f"Looking for submit button with selector: {selector}")
-                    if page.is_visible(selector, timeout=2000):
-                        logger.info(f"Found submit button with selector: {selector}")
-                        page.click(selector)
-                        submit_button_found = True
-                        break
-                except PlaywrightTimeoutError:
-                    logger.debug(f"Submit button not found with selector: {selector}")
-                    continue
-
-            if not submit_button_found:
-                logger.warning("Could not find submit button with any of the predefined selectors")
-                # Take a screenshot to see what's on screen
-                screenshot_path = Path("~/.Djin/logs/submit_button_not_found.png").expanduser()
-                page.screenshot(path=str(screenshot_path))
-                logger.warning(f"Screenshot saved to: {screenshot_path}")
-
-                # Try a last resort approach - look for any button that might be the submit button
-                try:
-                    logger.debug("Trying to find any button that might be the submit button")
-                    buttons = page.query_selector_all("button")
-                    logger.debug(f"Found {len(buttons)} buttons on page")
-
-                    # Click the last button (often the submit button in forms)
-                    if buttons:
-                        logger.info("Clicking the last button on the page as fallback")
-                        buttons[-1].click()
-                        submit_button_found = True
-                except Exception as e:
-                    logger.error(f"Error in fallback button click approach: {e}")
-
-            # Wait after submission attempt
-            page.wait_for_timeout(3000)  # Wait for submission processing
-
-            # --- 4. Verify Submission ---
-            logger.info("Verifying submission...")
-            screenshot_path = Path("~/.Djin/logs/after_submit.png").expanduser()
-            page.screenshot(path=str(screenshot_path))
-            logger.debug(f"Screenshot after submission saved to {screenshot_path}")
-
-            # Check if the modal is closed (primary success indicator)
-            # Use the submit button selector as a proxy for the modal being open
-            if not page.is_visible(submit_button_selector):
-                logger.info("Hour registration successful (modal likely closed).")
-                # Optional: Verify entry appears in the list (can be flaky)
-                try:
-                    entry_selector = f"text={description}"
-                    # Increase timeout slightly for list update
-                    page.wait_for_selector(entry_selector, state="visible", timeout=5000)
-                    logger.info(f"Verified: Found the newly added entry with description: '{description}'")
-                except PlaywrightTimeoutError:
-                    logger.warning(
-                        f"Could not verify entry '{description}' in list after submission (may take time to appear)."
-                    )
-                except Exception as e:
-                    logger.warning(f"Error verifying entry in list: {e}")
-                return True
-            else:
-                # Modal is still open, check for errors within the modal
-                logger.error("Hour registration failed (modal form still visible).")
-                # Check for known error message patterns within the modal context if possible
-                # Example: error_message_selector = f"{submit_button_selector} >> xpath=../.. >> .error-message"
-                error_message = "Submission failed, form still visible."
-                # You might need specific selectors for error messages within the modal
-                # if page.is_visible("selector-for-modal-error"):
-                #     error_message = page.text_content("selector-for-modal-error")
-
-                raise MoneyMonkError(f"Hour registration failed: {error_message}")
-
-    except (ConfigurationError, MoneyMonkError) as e:
-        logger.error(f"MoneyMonk hour registration failed: {e}")
-        raise  # Re-raise specific errors
-    except PlaywrightTimeoutError as e:
-        logger.error(f"Playwright operation timed out during registration: {e}")
-        raise MoneyMonkError(f"Operation timed out during registration: {e}")  # Wrap as MoneyMonkError
-    except PlaywrightError as e:
-        logger.error(f"A Playwright error occurred during registration: {e}")
-        raise MoneyMonkError(f"A browser automation error occurred during registration: {e}")  # Wrap as MoneyMonkError
-    except Exception as e:
-        logger.error(f"An unexpected error occurred during hour registration: {e}", exc_info=True)
-        raise MoneyMonkError(f"An unexpected error during hour registration: {str(e)}")  # Wrap as MoneyMonkError
+    _screenshot(page, "after_submit")
+    logger.info(f"Hour registration successful. Found the entry with description: '{description}'")

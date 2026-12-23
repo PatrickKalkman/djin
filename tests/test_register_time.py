@@ -41,11 +41,11 @@ class OutsideWorld:
         self.summarized.append(tasks)
         return SUMMARY
 
-    def register(self, date: str, description: str, hours: float, project_name: str, headless: bool) -> bool:
+    def register(self, date: str, description: str, hours: float, project_name: str, client_name: str | None, headless: bool) -> bool:
         if self.website_error:
             raise MoneyMonkError(self.website_error)
         self.registered.append(
-            {"date": date, "description": description, "hours": hours, "project": project_name}
+            {"date": date, "description": description, "hours": hours, "project": project_name, "client": client_name}
         )
         return True
 
@@ -76,7 +76,7 @@ def test_registers_what_was_shown_after_yes(world, register_time, capsys):
 
     assert world.fetched == [("HG", "2026-12-04")]
     assert world.registered == [
-        {"date": "2026-12-04", "description": SUMMARY, "hours": 6.0, "project": "FieldFlow"}
+        {"date": "2026-12-04", "description": SUMMARY, "hours": 6.0, "project": "FieldFlow", "client": "Hoogendoorn Growth Management"}
     ]
     shown = capsys.readouterr().out
     assert "Friday 4 December 2026" in shown
