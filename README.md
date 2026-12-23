@@ -66,11 +66,11 @@ djin
 # Add a note
 > /note add This is an important observation about the current task
 
-# Register time with an AI-generated summary
-> /register-time 2023-05-15 7.5
+# Register time with an AI-generated summary, after you confirm it
+> /register-time AION yesterday 7.5
 
 # Get an AI-generated work summary
-> /work-summary
+> /work-summary AION
 
 # Register hours in MoneyMonk
 > /accounting register-hours 2023-05-15 7.5 "Implemented new API endpoints"
@@ -113,8 +113,11 @@ djin
 # Register hours manually
 > /accounting register-hours 2023-05-15 7.5 "Implemented new API endpoints"
 
-# Register hours with AI-generated description
-> /register-time 2023-05-15 7.5
+# Register hours with AI-generated description. Date, customer and hours go in any order;
+# without a date it is today, without hours it is 8. You can edit or cancel before it is registered.
+> /register-time AION 2023-05-15 7.5
+> /register-time LG fri 4
+> /register-time HG 5 ["Meeting with the team"]
 ```
 
 ## 🔌 Architecture

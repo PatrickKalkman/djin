@@ -8,7 +8,10 @@ from datetime import date
 
 import pytest
 
-from djin.features.orchestrator.time_entry import EntryArgumentError, parse_entry_arguments
+from djin.features.orchestrator.time_entry import (
+    EntryArgumentError,
+    parse_entry_arguments,
+)
 
 CUSTOMERS = ("AION", "LG", "HG")
 WEDNESDAY = date(2026, 12, 23)

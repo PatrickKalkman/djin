@@ -3,25 +3,36 @@ ABOUTME: Command handlers for orchestrator operations.
 ABOUTME: Registers CLI commands for task overview, work summary, and time registration.
 """
 
-import json
 import logging
 import os
-from datetime import datetime
+from datetime import date
 from typing import List
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from djin.cli.commands import register_command
 from djin.common.config import load_config
 from djin.common.errors import DjinError, handle_error
 from djin.features.orchestrator.agent import CUSTOMERS, OrchestratorAgent
+from djin.features.orchestrator.confirmation import TimeEntry, confirm_entry
+from djin.features.orchestrator.time_entry import EntryArgumentError, parse_entry_arguments
 
 # Create console and agent
 console = Console()
 orchestrator_agent = OrchestratorAgent()
 logger = logging.getLogger("djin.orchestrator.commands")  # Define logger at module level
+
+DEFAULT_HOURS = 8.0
+VALID_CUSTOMERS = "|".join(CUSTOMERS)
+WORK_SUMMARY_USAGE = f"Usage: /work-summary <{VALID_CUSTOMERS}> [date]"
+REGISTER_TIME_USAGE = (
+    f"Usage: /register-time <{VALID_CUSTOMERS}> [date] [hours] [[\"manual task\", ...]], in any order. "
+    "A date is 2026-12-31, yesterday or a weekday such as fri."
+)
 
 
 def overview_command(args: List[str]) -> bool:
@@ -59,79 +70,31 @@ def overview_command(args: List[str]) -> bool:
         return False
 
 
-def _parse_customer(arg: str) -> str | None:
-    """Return the normalized customer name if arg is a valid customer code, else None."""
-    upper = arg.upper()
-    return upper if upper in CUSTOMERS else None
-
-
-def _parse_manual_descriptions(tokens: List[str]) -> List[str]:
-    """Parse trailing tokens into a list of manual task descriptions.
-
-    Accepts a JSON-style list such as ["task one", "task two"]. The shell splitter
-    strips quotes and breaks on whitespace, so the tokens are rejoined and parsed
-    leniently: a valid JSON list is used as-is, otherwise the text is stripped of
-    surrounding brackets and split on commas.
-    """
-    if not tokens:
-        return []
-    raw = " ".join(tokens).strip()
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, list):
-            return [str(item).strip() for item in parsed if str(item).strip()]
-    except ValueError:
-        pass
-    inner = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
-    items = [part.strip().strip("\"'").strip() for part in inner.split(",")]
-    return [item for item in items if item]
-
-
 def work_summary_command(args: List[str]) -> bool:
     """Generate a summary of tasks worked on for a specific date and customer."""
     try:
-        date_str = None
-        customer = None
-        display_date = "today"
-        remaining = list(args) if args else []
-
-        # Parse date if first arg looks like YYYY-MM-DD
-        if remaining and len(remaining[0]) == 10 and remaining[0][4] == "-" and remaining[0][7] == "-":
-            try:
-                datetime.strptime(remaining[0], "%Y-%m-%d")
-                date_str = remaining.pop(0)
-                display_date = date_str
-            except ValueError:
-                console.print("[red]Invalid date format. Please use YYYY-MM-DD.[/red]")
-                return False
-
-        # Parse customer
-        if remaining:
-            customer = _parse_customer(remaining[0])
-            if customer:
-                remaining.pop(0)
-            else:
-                console.print(
-                    f"[red]Unknown customer '{remaining[0]}'. "
-                    f"Valid customers: {', '.join(CUSTOMERS.keys())}[/red]"
-                )
-                return False
-
-        if not customer:
-            console.print(
-                f"[red]Customer is required. Valid customers: {', '.join(CUSTOMERS.keys())}[/red]"
-            )
+        try:
+            request = parse_entry_arguments(args, CUSTOMERS, today=date.today())
+            if request.hours is not None or request.descriptions:
+                raise EntryArgumentError("A work summary takes a date and a customer only.")
+        except EntryArgumentError as e:
+            _print_argument_error(e, WORK_SUMMARY_USAGE)
             return False
 
-        console.print(f"[cyan]Generating work summary for {customer} on {display_date}...[/cyan]")
-        summary_or_message = orchestrator_agent.generate_work_summary(date_str, customer=customer)
+        display_date = request.date.isoformat()
+        console.print(f"[cyan]Generating work summary for {request.customer} on {display_date}...[/cyan]")
+        summary_or_message = orchestrator_agent.generate_work_summary(display_date, customer=request.customer)
 
         if "No tasks found" in summary_or_message:
             console.print(f"[yellow]{summary_or_message}[/yellow]")
         else:
-            console.print(Panel(summary_or_message, title=f"Work Summary - {customer} ({display_date})", border_style="blue"))
+            console.print(
+                Panel(
+                    Text(summary_or_message),
+                    title=f"Work Summary - {request.customer} ({display_date})",
+                    border_style="blue",
+                )
+            )
 
         return True
     except DjinError as e:
@@ -144,103 +107,61 @@ def work_summary_command(args: List[str]) -> bool:
 
 
 def register_time_command(args: List[str]) -> bool:
-    """Register time with an auto-generated work summary.
-
-    Usage: /register-time [YYYY-MM-DD] <customer> [hours] [["manual task", ...]]
+    """Register time with an auto-generated work summary, after confirmation.
 
     Manual task descriptions are merged with the tasks fetched from Jira/ADO before
     the summary is generated, so hours can be registered even when no tasks are found.
     """
     try:
-        date_str = None
-        customer = None
-        hours = 8.0
-        remaining = list(args) if args else []
+        today = date.today()
+        try:
+            request = parse_entry_arguments(args, CUSTOMERS, today=today)
+        except EntryArgumentError as e:
+            _print_argument_error(e, REGISTER_TIME_USAGE)
+            return False
 
-        # Parse date if first arg looks like YYYY-MM-DD
-        if remaining and len(remaining[0]) == 10 and remaining[0][4] == "-" and remaining[0][7] == "-":
-            try:
-                datetime.strptime(remaining[0], "%Y-%m-%d")
-                date_str = remaining.pop(0)
-            except ValueError:
-                console.print("[red]Invalid date format. Please use YYYY-MM-DD.[/red]")
-                return False
-
-        # Parse customer (required)
-        if remaining:
-            customer = _parse_customer(remaining[0])
-            if customer:
-                remaining.pop(0)
-            else:
-                # Check if it's a number (hours without customer)
-                try:
-                    float(remaining[0])
-                    # It's a number, customer is missing
-                except ValueError:
-                    console.print(
-                        f"[red]Unknown customer '{remaining[0]}'. "
-                        f"Valid customers: {', '.join(CUSTOMERS.keys())}[/red]"
-                    )
-                    return False
-
-        if not customer:
+        display_date = request.date.isoformat()
+        console.print(f"[cyan]Summarizing the work for {request.customer} on {display_date}...[/cyan]")
+        summary = orchestrator_agent.generate_work_summary(
+            display_date, customer=request.customer, manual_descriptions=request.descriptions
+        )
+        if "No tasks found" in summary:
             console.print(
-                f"[red]Customer is required. "
-                f"Usage: /register-time [YYYY-MM-DD] <{'|'.join(CUSTOMERS.keys())}> [hours][/red]"
+                f"[yellow]Cannot register time: No tasks were found for {display_date}.\n"
+                f"Please verify the date or add a manual task.[/yellow]"
             )
             return False
 
-        # Parse hours (optional positional)
-        if remaining:
-            try:
-                hours = float(remaining[0])
-                remaining.pop(0)
-            except ValueError:
-                pass  # Not a number; treat as the start of manual task descriptions
-
-        # Any remaining tokens are manual task descriptions to merge into the summary
-        manual_descriptions = _parse_manual_descriptions(remaining)
-
-        display_date = date_str or "today"
-        manual_note = (
-            f" plus {len(manual_descriptions)} manual task(s)" if manual_descriptions else ""
+        entry = confirm_entry(
+            TimeEntry(
+                date=request.date,
+                customer=request.customer,
+                project=CUSTOMERS[request.customer]["moneymonk_project"],
+                hours=DEFAULT_HOURS if request.hours is None else request.hours,
+                description=summary,
+            ),
+            today=today,
         )
-        console.print(
-            f"[cyan]Registering {hours} hours for {customer} on {display_date} "
-            f"with auto-generated summary{manual_note}...[/cyan]"
-        )
+        if entry is None:
+            console.print("[yellow]Nothing registered.[/yellow]")
+            return False
 
-        result = orchestrator_agent.register_time_with_summary(
-            date_str, hours, customer=customer, manual_descriptions=manual_descriptions
+        what = f"{entry.hours:g} hours for {entry.customer} on {display_date}"
+        console.print(f"[cyan]Registering {what}...[/cyan]")
+        result = orchestrator_agent.register_hours(
+            display_date, entry.hours, customer=entry.customer, description=entry.description
         )
 
         if result["success"]:
-            console.print(
-                Panel(
-                    f"[green]Successfully registered {hours} hours for {customer} on {display_date}[/green]\n\n"
-                    f"[cyan]Summary:[/cyan] {result['summary']}",
-                    title="Time Registration Successful",
-                    border_style="green",
-                )
-            )
+            console.print(f"[green]Successfully registered {what}.[/green]")
             return True
-        else:
-            if "No tasks found" in result.get("summary", ""):
-                console.print(
-                    f"[yellow]{result.get('error', 'No tasks found for this date.')}\n"
-                    f"Please verify the date or register hours manually.[/yellow]"
-                )
-            else:
-                error_msg = result.get("error", "Unknown error during registration")
-                console.print(
-                    Panel(
-                        f"[red]Registration failed: {error_msg}[/red]\n\n"
-                        f"[cyan]Generated summary:[/cyan] {result.get('summary', 'No summary generated')}",
-                        title="Time Registration Failed",
-                        border_style="red",
-                    )
-                )
-            return False
+
+        message = Text()
+        message.append(f"Registration failed: {result['error']}\n\n", style="red")
+        message.append("Description: ", style="cyan")
+        message.append(entry.description)
+        console.print(Panel(message, title="Time Registration Failed", border_style="red"))
+        return False
 
     except DjinError as e:
         handle_error(e)
@@ -249,6 +170,11 @@ def register_time_command(args: List[str]) -> bool:
         logger.error(f"Unexpected error in register-time command: {e}", exc_info=True)
         console.print("[bold red]An unexpected error occurred while registering time.[/bold red]")
         return False
+
+
+def _print_argument_error(error: EntryArgumentError, usage: str) -> None:
+    # Text instead of str, so that brackets are not taken as markup.
+    console.print(Text(f"{error}\n{usage}", style="red"))
 
 
 def whoami_command(args: List[str]) -> bool:
@@ -305,17 +231,15 @@ def register_orchestrator_commands():
     """Registers all commands related to the orchestrator feature."""
     # logger is defined at module level
 
-    valid_customers = "|".join(CUSTOMERS.keys())
     commands_to_register = {
         "overview": (overview_command, "Show an overview of your tasks"),
         "work-summary": (
             work_summary_command,
-            f"Generate a work summary (Usage: /work-summary [YYYY-MM-DD] <{valid_customers}>)",
+            f"Generate a work summary ({escape(WORK_SUMMARY_USAGE)})",
         ),
         "register-time": (
             register_time_command,
-            f"Register time with auto-generated summary "
-            f"(Usage: /register-time [YYYY-MM-DD] <{valid_customers}> [hours] [[\"manual task\", ...]])",
+            f"Register time with auto-generated summary ({escape(REGISTER_TIME_USAGE)})",
         ),
         "whoami": (
             whoami_command,

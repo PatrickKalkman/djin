@@ -232,24 +232,9 @@ class OrchestratorAgent:
                     "error": "Cannot register time: No tasks were found for this date.",
                 }
 
-            from djin.features.accounting.api import get_accounting_api
-
-            accounting_api = get_accounting_api()
-
-            registration_result = accounting_api.register_hours(
-                date=date_str or datetime.now().strftime("%Y-%m-%d"),
-                description=summary,
-                hours=str(hours),
-                project_name=config["moneymonk_project"],
+            return self.register_hours(
+                date_str or datetime.now().strftime("%Y-%m-%d"), hours, customer=customer, description=summary
             )
-
-            success = registration_result.get("registration_successful", False)
-            return {
-                "summary": summary,
-                "registration_result": registration_result,
-                "success": success,
-                "error": None if success else registration_result.get("errors", ["Registration failed"])[0],
-            }
 
         except DjinError as e:
             logger.error(f"DjinError in register_time_with_summary: {e}", exc_info=True)
@@ -257,3 +242,33 @@ class OrchestratorAgent:
         except Exception as e:
             logger.error(f"Unexpected error in register_time_with_summary: {e}", exc_info=True)
             raise DjinError(f"Failed to register time with summary: {str(e)}")
+
+    def register_hours(self, date_str: str, hours: float, customer: str, description: str) -> Dict[str, Any]:
+        """
+        Registers hours on the MoneyMonk project of a customer.
+
+        Args:
+            date_str: Date string in YYYY-MM-DD format.
+            hours: Number of hours to register.
+            customer: Customer code (e.g. "AION", "LG").
+            description: The description of the entry.
+
+        Returns:
+            Dict with the same keys as register_time_with_summary.
+        """
+        from djin.features.accounting.api import get_accounting_api
+
+        registration_result = get_accounting_api().register_hours(
+            date=date_str,
+            description=description,
+            hours=str(hours),
+            project_name=CUSTOMERS[customer]["moneymonk_project"],
+        )
+
+        success = registration_result.get("registration_successful", False)
+        return {
+            "summary": description,
+            "registration_result": registration_result,
+            "success": success,
+            "error": None if success else registration_result.get("errors", ["Registration failed"])[0],
+        }
