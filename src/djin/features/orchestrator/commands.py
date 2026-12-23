@@ -1,6 +1,6 @@
 """
 ABOUTME: Command handlers for orchestrator operations.
-ABOUTME: Registers CLI commands for task overview, work summary, and time registration.
+ABOUTME: Registers CLI commands for task overview, work summary, time registration, and the hours of a week.
 """
 
 import logging
@@ -17,9 +17,11 @@ from rich.text import Text
 from djin.cli.commands import register_command
 from djin.common.config import load_config
 from djin.common.errors import DjinError, handle_error
+from djin.features.accounting.api import get_accounting_api
 from djin.features.orchestrator.agent import CUSTOMERS, OrchestratorAgent
 from djin.features.orchestrator.confirmation import TimeEntry, confirm_entry
 from djin.features.orchestrator.time_entry import EntryArgumentError, parse_entry_arguments
+from djin.features.orchestrator.week import parse_week_argument, week_table
 
 # Create console and agent
 console = Console()
@@ -33,6 +35,8 @@ REGISTER_TIME_USAGE = (
     f"Usage: /register-time <{VALID_CUSTOMERS}> [date] [hours] [[\"manual task\", ...]], in any order. "
     "A date is 2026-12-31, yesterday or a weekday such as fri."
 )
+
+WEEK_USAGE = "Usage: /week [last|date]. A date is 2026-12-31, yesterday or a weekday such as fri, and stands for its week."
 
 
 def overview_command(args: List[str]) -> bool:
@@ -172,6 +176,28 @@ def register_time_command(args: List[str]) -> bool:
         return False
 
 
+def week_command(args: List[str]) -> bool:
+    """Show the hours that MoneyMonk has for a week, per day and customer."""
+    try:
+        today = date.today()
+        try:
+            monday = parse_week_argument(args, today)
+        except EntryArgumentError as e:
+            _print_argument_error(e, WEEK_USAGE)
+            return False
+
+        console.print("[cyan]Reading the hours from MoneyMonk...[/cyan]")
+        console.print(week_table(monday, get_accounting_api().read_week(monday), CUSTOMERS, today))
+        return True
+    except DjinError as e:
+        handle_error(e)
+        return False
+    except Exception as e:
+        logger.error(f"Unexpected error in week command: {e}", exc_info=True)
+        console.print("[bold red]An unexpected error occurred while reading the week.[/bold red]")
+        return False
+
+
 def _print_argument_error(error: EntryArgumentError, usage: str) -> None:
     # Text instead of str, so that brackets are not taken as markup.
     console.print(Text(f"{error}\n{usage}", style="red"))
@@ -241,6 +267,7 @@ def register_orchestrator_commands():
             register_time_command,
             f"Register time with auto-generated summary ({escape(REGISTER_TIME_USAGE)})",
         ),
+        "week": (week_command, f"Show the registered hours of a week ({escape(WEEK_USAGE)})"),
         "whoami": (
             whoami_command,
             "Show which Jira and Azure DevOps accounts djin is authenticated as",

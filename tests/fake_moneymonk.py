@@ -1,6 +1,6 @@
 """
 ABOUTME: A stand-in for the MoneyMonk website, served to a real browser by the tests.
-ABOUTME: Copies how the site behaved on 2026-12-23: login with TOTP, and the time entry form.
+ABOUTME: Copies how the site behaved on 2026-12-23: login with TOTP, the time entry form and a week's entries.
 """
 
 import json
@@ -62,7 +62,16 @@ HOURS_PAGE = """
 <script>
 const app = document.getElementById("app");
 if (!document.cookie.includes("Authorization=" + SESSION)) location.href = "/v2/authenticate";
-else setTimeout(showForm, 100);
+else { setTimeout(showForm, 100); setTimeout(fetchWeek, SITE.entries_delay); }
+function fetchWeek() {
+  // The page reads the week, from Monday to Sunday, of the date it was opened with
+  const monday = new Date(new URLSearchParams(location.search).get("date") || Date.now());
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+  const sunday = new Date(monday);
+  sunday.setUTCDate(sunday.getUTCDate() + 6);
+  const day = d => d.toISOString().slice(0, 10);
+  fetch(`/api/v2/administrations/1/time-entries?userId=1&startEntryDate=${day(monday)}&endEntryDate=${day(sunday)}`);
+}
 function showForm() {
   app.innerHTML = `<input id="time">
     <div class="react-select__control">Alle projecten</div><div id="options"></div><div id="task"></div>
@@ -105,6 +114,18 @@ function showForm() {
 """
 
 
+def booked(day: str, hours: float, project: str, client: str | None) -> dict:
+    """An entry as MoneyMonk's own page receives it, without the fields that djin has no use for."""
+    contact = {"id": 1, "type": "company", "name": client, "consumerName": None} if client else None
+    return {
+        "id": 1,
+        "project": {"id": 1, "name": project, "contact": contact},
+        "timeWorkedInSeconds": int(hours * 3600),
+        "description": "Worked on something.",
+        "entryDate": day,
+    }
+
+
 @dataclass
 class FakeMoneyMonk:
     """The website's state, and what was sent to it."""
@@ -123,6 +144,9 @@ class FakeMoneyMonk:
     rejects_entries: bool = False
     session: int = 1
     redirect_hours_to: str | None = None
+    booked: list[dict] = field(default_factory=list)
+    entries_status: int = 200
+    entries_delay: int = 0
     visited: list[str] = field(default_factory=list)
     logins: list[dict] = field(default_factory=list)
     entries: list[dict] = field(default_factory=list)
@@ -135,6 +159,11 @@ class FakeMoneyMonk:
         url = urlparse(route.request.url)
         if route.request.method == "POST":
             route.fulfill(json=self._receive(url.path, json.loads(route.request.post_data or "{}")))
+            return
+        if url.path.endswith("/time-entries"):
+            week = parse_qs(url.query)
+            first, last = week["startEntryDate"][0], week["endEntryDate"][0]
+            route.fulfill(status=self.entries_status, json=self.answer_entries(first, last))
             return
         self.visited.append(route.request.url)
         page = LOGIN_PAGE
@@ -150,9 +179,13 @@ class FakeMoneyMonk:
             "projects": self.projects,
             "ignores_choice": self.ignores_choice,
             "no_add_button": self.no_add_button,
+            "entries_delay": self.entries_delay,
         }
         state = f"<script>const SESSION = 's{self.session}', SITE = {json.dumps(site)};</script>"
         route.fulfill(content_type="text/html", body=state + page)
+
+    def answer_entries(self, first: str, last: str) -> list:
+        return [entry for entry in self.booked if first <= entry["entryDate"] <= last]
 
     def _receive(self, path: str, data: dict) -> dict:
         if path == "/fake/login":

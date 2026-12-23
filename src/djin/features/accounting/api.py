@@ -1,13 +1,15 @@
 """
 ABOUTME: Public API for the accounting agent.
-ABOUTME: Provides a singleton AccountingAPI that delegates to AccountingAgent for hour registration.
+ABOUTME: Provides a singleton AccountingAPI for registering hours and reading the hours of a week.
 """
 
+from datetime import date as Date
 from typing import Any, Dict
 
 from loguru import logger  # Import Loguru logger
 
 from djin.features.accounting.agent import AccountingAgent
+from djin.features.accounting.playwright_client import BookedEntry, read_week
 
 # Singleton instance
 _accounting_agent_api = None
@@ -56,4 +58,6 @@ class AccountingAPI:
             date, description, hours, project_name=project_name, client_name=client_name
         )
 
-
+    def read_week(self, day: Date) -> list[BookedEntry]:
+        """Read the entries that MoneyMonk has for the week of a date, from Monday to Sunday."""
+        return read_week(day)

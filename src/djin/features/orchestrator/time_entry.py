@@ -79,7 +79,7 @@ def parse_entry_arguments(tokens: list[str], customers: Collection[str], today: 
             keep("customer", token.upper())
         elif re.fullmatch(r"\d+(\.\d+)?", token):
             keep("hours", parse_hours(token))
-        elif (day := _parse_date(token, today)) is not None:
+        elif (day := parse_date(token, today)) is not None:
             keep("date", day)
         else:
             raise EntryArgumentError(
@@ -98,7 +98,7 @@ def parse_entry_arguments(tokens: list[str], customers: Collection[str], today: 
     )
 
 
-def _parse_date(token: str, today: date) -> date | None:
+def parse_date(token: str, today: date) -> date | None:
     """Return the date a token stands for, or None when it is not written as a date."""
     word = token.lower()
     if word == "today":

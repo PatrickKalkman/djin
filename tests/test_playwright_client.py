@@ -1,6 +1,6 @@
 """
 ABOUTME: Tests for the MoneyMonk browser client, run in a real browser against a fake MoneyMonk.
-ABOUTME: Covers the reused login, where credentials may go, and stopping when something is off.
+ABOUTME: Covers the reused login, where credentials may go, reading a week, and stopping when something is off.
 """
 
 import os
@@ -10,10 +10,11 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import date
 from pathlib import Path
 
 import pytest
-from fake_moneymonk import EMAIL, HOURS_URL, PASSWORD, TOTP_SECRET, FakeMoneyMonk
+from fake_moneymonk import EMAIL, HOURS_URL, PASSWORD, TOTP_SECRET, FakeMoneyMonk, booked
 from loguru import logger
 from playwright.sync_api import Browser
 
@@ -174,6 +175,52 @@ def test_credentials_are_not_entered_after_a_redirect_elsewhere(site):
         register()
 
     assert site.logins == []
+
+
+@pytest.mark.parametrize("delay", [0, 600], ids=["before the form", "after the form"])
+def test_reads_the_entries_of_the_week_of_a_date(site, delay: int):
+    site.entries_delay = delay
+    site.booked = [
+        booked("2026-12-20", 4, "AION Titan Streaming Platform Development", "AION STREAMING B.V."),
+        booked("2026-12-21", 4.5, "FieldFlow", "Hoogendoorn Growth Management"),
+        booked("2026-12-27", 1, "Administration", None),
+    ]
+
+    assert client.read_week(date(2026, 12, 23)) == [
+        client.BookedEntry(date(2026, 12, 21), 4.5, "FieldFlow", "Hoogendoorn Growth Management"),
+        client.BookedEntry(date(2026, 12, 27), 1, "Administration", ""),
+    ]
+
+
+def test_a_week_without_entries_is_empty(site):
+    assert client.read_week(date(2026, 12, 23)) == []
+
+
+def test_reading_a_week_shares_the_login_and_registers_nothing(site):
+    register()
+    client.read_week(date(2026, 12, 23))
+
+    assert len(site.logins) == 1
+    assert len(site.entries) == 1
+
+
+def test_a_week_that_does_not_arrive_is_an_error(site):
+    site.entries_status = 500
+
+    with pytest.raises(MoneyMonkError, match="did not send the entries"):
+        client.read_week(date(2026, 12, 23))
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{}, {**booked("2026-12-21", 4, "FieldFlow", None), "entryDate": "21-12-2026"}, "FieldFlow"],
+    ids=["no fields", "other date", "no object"],
+)
+def test_entries_that_look_different_are_an_error(site, monkeypatch, entry):
+    monkeypatch.setattr(site, "answer_entries", lambda first, last: [entry])
+
+    with pytest.raises(MoneyMonkError, match="look different"):
+        client.read_week(date(2026, 12, 23))
 
 
 def test_settings_from_the_env_file_are_used(site, monkeypatch):

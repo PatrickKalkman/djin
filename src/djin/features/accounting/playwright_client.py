@@ -1,20 +1,22 @@
 """
-ABOUTME: Playwright-based client for automating MoneyMonk time registration.
-ABOUTME: Handles login (with TOTP) and hour entry form submission via browser automation.
+ABOUTME: Playwright-based client for registering hours on MoneyMonk, and reading them back.
+ABOUTME: Handles login (with TOTP), the hour entry form and the entries of a week.
 """
 
 import contextlib
 import os
 import signal
 from collections.abc import Iterator
-from datetime import datetime
-from urllib.parse import urlparse
+from dataclasses import dataclass
+from datetime import date as Date
+from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlparse
 
 import keyring
 import pyotp
 from loguru import logger
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, StorageState, sync_playwright
+from playwright.sync_api import Page, Response, StorageState, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from djin.common.config import SERVICE_NAME, load_config
@@ -46,6 +48,16 @@ ADD_BUTTON = f"{BUTTON}:has-text('Toevoegen')"
 _session: StorageState | None = None
 
 
+@dataclass(frozen=True)
+class BookedEntry:
+    """A time entry as MoneyMonk has it."""
+
+    date: Date
+    hours: float
+    project: str
+    client: str
+
+
 def _get_moneymonk_credentials() -> dict[str, str]:
     """Loads MoneyMonk credentials from the environment, or else from config and keyring."""
     config = load_config()  # Also loads the .env files into the environment
@@ -71,6 +83,16 @@ def _get_moneymonk_credentials() -> dict[str, str]:
 def _is_moneymonk(url: str) -> bool:
     parts = urlparse(url)
     return parts.scheme == "https" and parts.hostname == MONEYMONK_HOST
+
+
+def _hours_url(date: str) -> str:
+    """The address of the hours page of a date (YYYY-MM-DD)."""
+    base_time_entry_url = os.environ.get("BASE_TIME_ENTRY_URL")
+    if not base_time_entry_url:
+        raise ConfigurationError("BASE_TIME_ENTRY_URL not set in environment. Please add it to your .env file.")
+    if not _is_moneymonk(base_time_entry_url):
+        raise ConfigurationError(f"BASE_TIME_ENTRY_URL is '{base_time_entry_url}', not on {START_URL}.")
+    return f"{base_time_entry_url}?date={date}"
 
 
 @contextlib.contextmanager
@@ -247,15 +269,9 @@ def register_hours_on_website(
 
     with _browser_errors("hour registration"):
         credentials = _get_moneymonk_credentials()
-        base_time_entry_url = os.environ.get("BASE_TIME_ENTRY_URL")
-        if not base_time_entry_url:
-            raise ConfigurationError("BASE_TIME_ENTRY_URL not set in environment. Please add it to your .env file.")
-        if not _is_moneymonk(base_time_entry_url):
-            raise ConfigurationError(f"BASE_TIME_ENTRY_URL is '{base_time_entry_url}', not on {START_URL}.")
-
-        entry_date = date if date else datetime.now().strftime("%Y-%m-%d")
+        hours_url = _hours_url(date if date else datetime.now().strftime("%Y-%m-%d"))
         with playwright_context(headless=headless) as page:
-            _open_page(page, f"{base_time_entry_url}?date={entry_date}", TIME_INPUT, credentials)
+            _open_page(page, hours_url, TIME_INPUT, credentials)
             _fill_entry(page, description, hours, project_name, client_name)
             _submit_entry(page, description)
     return True
@@ -302,3 +318,53 @@ def _submit_entry(page: Page, description: str) -> None:
 
     _screenshot(page, "after_submit")
     logger.info(f"Hour registration successful. Found the entry with description: '{description}'")
+
+
+def read_week(day: Date) -> list[BookedEntry]:
+    """
+    Reads the time entries of the week of a date, from Monday to Sunday.
+
+    The hours page of a date receives the entries of the whole week as JSON from MoneyMonk.
+    That answer is read, not what the page shows.
+
+    Raises:
+        ConfigurationError: If credentials or necessary URLs are not configured.
+        MoneyMonkError: If the login fails, or the entries do not arrive as expected.
+    """
+    monday = (day - timedelta(days=day.weekday())).isoformat()
+    logger.info(f"Reading the time entries of the week of {monday}...")
+
+    def has_entries(response: Response) -> bool:
+        url = urlparse(response.url)
+        return (
+            _is_moneymonk(response.url)
+            and url.path.endswith("/time-entries")
+            and parse_qs(url.query).get("startEntryDate") == [monday]
+            and response.ok
+        )
+
+    with _browser_errors("reading of a week"):
+        credentials = _get_moneymonk_credentials()
+        hours_url = _hours_url(day.isoformat())
+        with playwright_context(headless=True) as page:
+            answers: list[Response] = []
+            page.on("response", lambda response: answers.append(response) if has_entries(response) else None)
+            _open_page(page, hours_url, TIME_INPUT, credentials)
+            with _expecting(page, "MoneyMonk did not send the entries of the week.", "week_not_read"):
+                answer = answers[-1] if answers else page.wait_for_event("response", has_entries)
+            return _parse_entries(answer)
+
+
+def _parse_entries(answer: Response) -> list[BookedEntry]:
+    try:
+        return [
+            BookedEntry(
+                date=Date.fromisoformat(entry["entryDate"]),
+                hours=entry["timeWorkedInSeconds"] / 3600,
+                project=entry["project"]["name"],
+                client=(entry["project"]["contact"] or {}).get("name") or "",
+            )
+            for entry in answer.json()
+        ]
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise MoneyMonkError(f"The entries that MoneyMonk sent look different than djin expects: {e!r}") from e
