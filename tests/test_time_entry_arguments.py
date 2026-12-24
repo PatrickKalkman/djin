@@ -17,8 +17,13 @@ CUSTOMERS = ("AION", "LG", "HG")
 WEDNESDAY = date(2026, 12, 23)
 
 
-def parse(typed: str):
+def parse_all(typed: str):
     return parse_entry_arguments(shlex.split(typed), CUSTOMERS, today=WEDNESDAY)
+
+
+def parse(typed: str):
+    [request] = parse_all(typed)
+    return request
 
 
 @pytest.mark.parametrize(
@@ -92,10 +97,41 @@ def test_hours_that_cannot_be_right_are_refused(typed: str):
         parse(typed)
 
 
-@pytest.mark.parametrize("typed", ["lg hg 4", "lg 4 8", "lg yesterday 2026-12-15"])
+@pytest.mark.parametrize("typed", ["lg 4 8", "lg yesterday 2026-12-15", "lg 4 lg 4", "lg 3 4 hg 5"])
 def test_a_value_given_twice_is_refused(typed: str):
     with pytest.raises(EntryArgumentError, match="twice"):
         parse(typed)
+
+
+@pytest.mark.parametrize("typed", ["2026-12-15 lg 3 hg 5", "lg 3 2026-12-15 hg 5", "lg 2026-12-15 3 hg 5", "lg 3 hg 5 2026-12-15"])
+def test_several_customers_each_have_the_hours_after_them(typed: str):
+    requests = parse_all(typed)
+
+    assert [(request.date, request.customer, request.hours) for request in requests] == [
+        (date(2026, 12, 15), "LG", 3.0),
+        (date(2026, 12, 15), "HG", 5.0),
+    ]
+
+
+def test_several_customers_each_have_the_tasks_after_them():
+    requests = parse_all('aion 8 lg 3 ["Demo", "Review"] hg ["Team meeting"] 5')
+
+    assert [(request.customer, request.descriptions) for request in requests] == [
+        ("AION", []),
+        ("LG", ["Demo", "Review"]),
+        ("HG", ["Team meeting"]),
+    ]
+
+
+@pytest.mark.parametrize("typed", ["3 lg 5 hg", "3 lg hg 5", '["Demo"] lg 3 hg 5', "lg hg 4", "lg 3 hg", "lg hg"])
+def test_several_customers_without_clear_hours_or_tasks_are_refused(typed: str):
+    with pytest.raises(EntryArgumentError, match="after each customer"):
+        parse_all(typed)
+
+
+def test_more_hours_than_a_day_has_are_refused():
+    with pytest.raises(EntryArgumentError, match="25 hours"):
+        parse_all("aion 13 lg 12")
 
 
 @pytest.mark.parametrize("typed", ["", "2026-12-15 4"])

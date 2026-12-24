@@ -19,7 +19,7 @@ from djin.common.config import load_config
 from djin.common.errors import DjinError, handle_error
 from djin.features.accounting.api import get_accounting_api
 from djin.features.orchestrator.agent import CUSTOMERS, OrchestratorAgent
-from djin.features.orchestrator.confirmation import TimeEntry, confirm_entry
+from djin.features.orchestrator.confirmation import TimeEntry, confirm_entries
 from djin.features.orchestrator.time_entry import EntryArgumentError, parse_entry_arguments
 from djin.features.orchestrator.week import parse_week_argument, week_table
 
@@ -33,7 +33,8 @@ VALID_CUSTOMERS = "|".join(CUSTOMERS)
 WORK_SUMMARY_USAGE = f"Usage: /work-summary <{VALID_CUSTOMERS}> [date]"
 REGISTER_TIME_USAGE = (
     f"Usage: /register-time <{VALID_CUSTOMERS}> [date] [hours] [[\"manual task\", ...]], in any order. "
-    "A date is 2026-12-31, yesterday or a weekday such as fri."
+    "A date is 2026-12-31, yesterday or a weekday such as fri. "
+    "For several customers, put the hours and tasks after each of them: lg 3 hg 5."
 )
 
 WEEK_USAGE = "Usage: /week [last|date]. A date is 2026-12-31, yesterday or a weekday such as fri, and stands for its week."
@@ -78,8 +79,8 @@ def work_summary_command(args: List[str]) -> bool:
     """Generate a summary of tasks worked on for a specific date and customer."""
     try:
         try:
-            request = parse_entry_arguments(args, CUSTOMERS, today=date.today())
-            if request.hours is not None or request.descriptions:
+            request, *others = parse_entry_arguments(args, CUSTOMERS, today=date.today())
+            if others or request.hours is not None or request.descriptions:
                 raise EntryArgumentError("A work summary takes a date and a customer only.")
         except EntryArgumentError as e:
             _print_argument_error(e, WORK_SUMMARY_USAGE)
@@ -111,7 +112,7 @@ def work_summary_command(args: List[str]) -> bool:
 
 
 def register_time_command(args: List[str]) -> bool:
-    """Register time with an auto-generated work summary, after confirmation.
+    """Register time for one or more customers with auto-generated work summaries, after confirmation.
 
     Manual task descriptions are merged with the tasks fetched from Jira/ADO before
     the summary is generated, so hours can be registered even when no tasks are found.
@@ -119,53 +120,46 @@ def register_time_command(args: List[str]) -> bool:
     try:
         today = date.today()
         try:
-            request = parse_entry_arguments(args, CUSTOMERS, today=today)
+            requests = parse_entry_arguments(args, CUSTOMERS, today=today)
         except EntryArgumentError as e:
             _print_argument_error(e, REGISTER_TIME_USAGE)
             return False
 
-        display_date = request.date.isoformat()
-        console.print(f"[cyan]Summarizing the work for {request.customer} on {display_date}...[/cyan]")
-        summary = orchestrator_agent.generate_work_summary(
-            display_date, customer=request.customer, manual_descriptions=request.descriptions
-        )
-        if "No tasks found" in summary:
-            console.print(
-                f"[yellow]Cannot register time: No tasks were found for {display_date}.\n"
-                f"Please verify the date or add a manual task.[/yellow]"
+        entries = []
+        for request in requests:
+            display_date = request.date.isoformat()
+            console.print(f"[cyan]Summarizing the work for {request.customer} on {display_date}...[/cyan]")
+            summary = orchestrator_agent.generate_work_summary(
+                display_date, customer=request.customer, manual_descriptions=request.descriptions
             )
-            return False
+            if "No tasks found" in summary:
+                console.print(
+                    f"[yellow]Cannot register time: No tasks were found for {request.customer} on {display_date}.\n"
+                    f"Please verify the date or add a manual task.[/yellow]"
+                )
+                return False
+            entries.append(
+                TimeEntry(
+                    date=request.date,
+                    customer=request.customer,
+                    project=CUSTOMERS[request.customer]["moneymonk_project"],
+                    hours=DEFAULT_HOURS if request.hours is None else request.hours,
+                    description=summary,
+                )
+            )
 
-        entry = confirm_entry(
-            TimeEntry(
-                date=request.date,
-                customer=request.customer,
-                project=CUSTOMERS[request.customer]["moneymonk_project"],
-                hours=DEFAULT_HOURS if request.hours is None else request.hours,
-                description=summary,
-            ),
-            today=today,
-        )
-        if entry is None:
+        entries = confirm_entries(entries, today=today)
+        if entries is None:
             console.print("[yellow]Nothing registered.[/yellow]")
             return False
 
-        what = f"{entry.hours:g} hours for {entry.customer} on {display_date}"
-        console.print(f"[cyan]Registering {what}...[/cyan]")
-        result = orchestrator_agent.register_hours(
-            display_date, entry.hours, customer=entry.customer, description=entry.description
-        )
-
-        if result["success"]:
-            console.print(f"[green]Successfully registered {what}.[/green]")
-            return True
-
-        message = Text()
-        message.append(f"Registration failed: {result['error']}\n\n", style="red")
-        message.append("Description: ", style="cyan")
-        message.append(entry.description)
-        console.print(Panel(message, title="Time Registration Failed", border_style="red"))
-        return False
+        for number, entry in enumerate(entries, start=1):
+            if not _register(entry):
+                not_tried = [f"{other.hours:g} hours for {other.customer}" for other in entries[number:]]
+                if not_tried:
+                    console.print(f"[yellow]Not tried: {', '.join(not_tried)}.[/yellow]")
+                return False
+        return True
 
     except DjinError as e:
         handle_error(e)
@@ -196,6 +190,26 @@ def week_command(args: List[str]) -> bool:
         logger.error(f"Unexpected error in week command: {e}", exc_info=True)
         console.print("[bold red]An unexpected error occurred while reading the week.[/bold red]")
         return False
+
+
+def _register(entry: TimeEntry) -> bool:
+    """Register a confirmed entry on MoneyMonk, and show how that went."""
+    display_date = entry.date.isoformat()
+    what = f"{entry.hours:g} hours for {entry.customer} on {display_date}"
+    console.print(f"[cyan]Registering {what}...[/cyan]")
+    result = orchestrator_agent.register_hours(
+        display_date, entry.hours, customer=entry.customer, description=entry.description
+    )
+    if result["success"]:
+        console.print(f"[green]Successfully registered {what}.[/green]")
+        return True
+
+    message = Text()
+    message.append(f"Registration failed: {result['error']}\n\n", style="red")
+    message.append("Description: ", style="cyan")
+    message.append(entry.description)
+    console.print(Panel(message, title=f"Time Registration Failed - {entry.customer}", border_style="red"))
+    return False
 
 
 def _print_argument_error(error: EntryArgumentError, usage: str) -> None:

@@ -21,7 +21,7 @@ class EntryArgumentError(DjinError):
 
 @dataclass(frozen=True)
 class EntryRequest:
-    """What was asked for on the command line. Hours are None when they were not given."""
+    """What was asked for one customer on the command line. Hours are None when they were not given."""
 
     date: date
     customer: str
@@ -39,9 +39,12 @@ def parse_hours(text: str) -> float:
     return hours
 
 
-def parse_entry_arguments(tokens: list[str], customers: Collection[str], today: date) -> EntryRequest:
+def parse_entry_arguments(tokens: list[str], customers: Collection[str], today: date) -> list[EntryRequest]:
     """
-    Read a date, a customer, hours and manual tasks, in any order.
+    Read a date, a customer, hours and manual tasks, in any order, or several customers.
+
+    Several customers share the date. Each has its own hours, and manual tasks if any, after
+    it: lg 3 hg 5. In any other order it would be a guess which hours belong to whom.
 
     Manual tasks are a list such as ["task one", "task two"], or quoted phrases. Any other
     word that is not recognised is refused, because taking it as a task would book the
@@ -52,16 +55,16 @@ def parse_entry_arguments(tokens: list[str], customers: Collection[str], today: 
         customers: The valid customer codes, in upper case.
         today: The date used when none is given, and that relative dates count from.
 
+    Returns:
+        One request per customer, in the order they were typed.
+
     Raises:
         EntryArgumentError: If an argument is not recognised, is given twice or is missing.
     """
-    values: dict = {}
-    descriptions: list[str] = []
-
-    def keep(name: str, value: object) -> None:
-        if name in values:
-            raise EntryArgumentError(f"The {name} is given twice: {values[name]} and {value}.")
-        values[name] = value
+    day: date | None = None
+    codes: list[str] = []
+    hours: list[tuple[int, float]] = []  # Each with the number of customers typed before it
+    tasks: list[tuple[int, list[str]]] = []
 
     remaining = list(tokens)
     while remaining:
@@ -72,30 +75,54 @@ def parse_entry_arguments(tokens: list[str], customers: Collection[str], today: 
                 if not remaining:
                     raise EntryArgumentError("The list of manual tasks has no closing ].")
                 bracketed.append(remaining.pop(0))
-            descriptions += _parse_task_list(" ".join(bracketed))
+            tasks.append((len(codes), _parse_task_list(" ".join(bracketed))))
         elif " " in token:
-            descriptions.append(token.strip().rstrip(","))
+            tasks.append((len(codes), [token.strip().rstrip(",")]))
         elif token.upper() in customers:
-            keep("customer", token.upper())
+            if token.upper() in codes:
+                raise EntryArgumentError(f"The customer {token.upper()} is given twice.")
+            codes.append(token.upper())
         elif re.fullmatch(r"\d+(\.\d+)?", token):
-            keep("hours", parse_hours(token))
-        elif (day := parse_date(token, today)) is not None:
-            keep("date", day)
+            hours.append((len(codes), parse_hours(token)))
+        elif (parsed := parse_date(token, today)) is not None:
+            if day is not None:
+                raise EntryArgumentError(f"The date is given twice: {day} and {parsed}.")
+            day = parsed
         else:
             raise EntryArgumentError(
                 f"'{token}' is not a customer ({', '.join(customers)}), a date (2026-12-31, "
                 'yesterday, fri) or a number of hours. Put manual tasks in a list: ["my task"].'
             )
 
-    if "customer" not in values:
+    if not codes:
         raise EntryArgumentError(f"Customer is required. Valid customers: {', '.join(customers)}.")
+    if len(codes) == 1:
+        # With one customer everything is of that customer, also what was typed before it.
+        hours = [(1, value) for _, value in hours]
+        tasks = [(1, items) for _, items in tasks]
 
-    return EntryRequest(
-        date=values.get("date", today),
-        customer=values["customer"],
-        hours=values.get("hours"),
-        descriptions=descriptions,
-    )
+    requests = []
+    for number, code in enumerate(codes, start=1):
+        own_hours = [value for position, value in hours if position == number]
+        if len(own_hours) > 1:
+            raise EntryArgumentError(f"The hours of {code} are given twice: {own_hours[0]:g} and {own_hours[1]:g}.")
+        requests.append(
+            EntryRequest(
+                date=day or today,
+                customer=code,
+                hours=own_hours[0] if own_hours else None,
+                descriptions=[item for position, items in tasks if position == number for item in items],
+            )
+        )
+
+    if len(codes) > 1:
+        before_first = any(position == 0 for position, _ in [*hours, *tasks])
+        if before_first or any(request.hours is None for request in requests):
+            raise EntryArgumentError("With several customers, put the hours and tasks after each customer: lg 3 hg 5.")
+        total = sum(request.hours for request in requests)
+        if total > MAX_HOURS_PER_DAY:
+            raise EntryArgumentError(f"{total:g} hours does not fit in a day.")
+    return requests
 
 
 def parse_date(token: str, today: date) -> date | None:

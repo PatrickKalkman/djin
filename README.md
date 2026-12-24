@@ -119,6 +119,9 @@ djin
 > /register-time LG fri 4
 > /register-time HG 5 ["Meeting with the team"]
 
+# Register several customers on one day, with the hours and any manual tasks after each of them
+> /register-time fri LG 3 HG 5 ["Meeting with the team"]
+
 # Show the registered hours per day and customer, of this week, last week or the week of a date.
 # Weekdays without hours are marked, and customers that are booked twice on a day.
 > /week

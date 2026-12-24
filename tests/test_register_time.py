@@ -32,17 +32,19 @@ class OutsideWorld:
         self.summarized: list[list[dict]] = []
         self.registered: list[dict] = []
         self.website_error: str | None = None
+        self.website_error_for = ""  # A part of the project name, so without one it is for every project
+        self.without_tasks: str | None = None
 
     def fetch(self, customer: str, date_str: str) -> list[dict]:
         self.fetched.append((customer, date_str))
-        return self.tasks
+        return [] if customer == self.without_tasks else self.tasks
 
     def summarize(self, tasks: list[dict]) -> str:
         self.summarized.append(tasks)
         return SUMMARY
 
     def register(self, date: str, description: str, hours: float, project_name: str, client_name: str | None, headless: bool) -> bool:
-        if self.website_error:
+        if self.website_error and self.website_error_for in project_name:
             raise MoneyMonkError(self.website_error)
         self.registered.append(
             {"date": date, "description": description, "hours": hours, "project": project_name, "client": client_name}
@@ -163,6 +165,68 @@ def test_failed_registration_shows_the_reason_and_the_description(world, registe
     shown = capsys.readouterr().out
     assert "Login failed" in shown
     assert SUMMARY in shown
+
+
+def test_several_customers_are_registered_after_one_yes(world, register_time, capsys):
+    assert register_time("lg 3 hg 5 2026-12-4", "y\r") is True
+
+    assert [(entry["date"], entry["project"], entry["hours"]) for entry in world.registered] == [
+        ("2026-12-04", "LLM Project", 3.0),
+        ("2026-12-04", "FieldFlow", 5.0),
+    ]
+    shown = capsys.readouterr().out
+    assert shown.count("Friday 4 December 2026") == 1
+    assert "LG (LLM Project)" in shown
+    assert "HG (FieldFlow)" in shown
+
+
+def test_cancelling_several_customers_registers_none(world, register_time):
+    assert register_time("lg 3 hg 5", "n\r") is False
+
+    assert world.registered == []
+
+
+def test_edit_goes_through_every_customer(world, register_time):
+    register_time("lg 3 hg 5", f"e\r{CTRL_A_CTRL_K}2\r\r{CTRL_A_CTRL_K}6\r{CTRL_A_CTRL_K}Demo\ry\r")
+
+    assert [(entry["hours"], entry["description"]) for entry in world.registered] == [(2.0, SUMMARY), (6.0, "Demo")]
+
+
+def test_manual_tasks_go_to_their_own_customer(world, register_time):
+    register_time('lg 3 ["Demo"] hg 5 ["Team meeting"]', "y\r")
+
+    assert [[task["summary"] for task in tasks] for tasks in world.summarized] == [
+        ["Badge reader", "Demo"],
+        ["Badge reader", "Team meeting"],
+    ]
+
+
+def test_one_customer_without_tasks_registers_none(world, register_time, capsys):
+    world.without_tasks = "HG"
+
+    assert register_time("lg 3 hg 5", "") is False
+
+    assert world.registered == []
+    assert "No tasks were found for HG" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_failure_stops_and_names_what_was_not_tried(world, register_time, capsys):
+    world.website_error, world.website_error_for = "MoneyMonk did not confirm the entry.", "LLM"
+
+    assert register_time("aion 8 lg 3 hg 5", "y\r") is False
+
+    assert [entry["project"] for entry in world.registered] == ["AION Titan"]
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "Successfully registered 8 hours for AION" in shown
+    assert "did not confirm" in shown
+    assert "Not tried: 5 hours for HG" in shown
+
+
+def test_work_summary_refuses_several_customers(world, capsys):
+    assert commands.work_summary_command(["lg", "3", "hg", "5"]) is False
+
+    assert world.fetched == []
+    assert "Usage: /work-summary" in capsys.readouterr().out
 
 
 def test_work_summary_reads_the_date_after_the_customer(world, capsys):

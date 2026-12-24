@@ -1,6 +1,6 @@
 """
-ABOUTME: Shows a time entry before it goes to MoneyMonk and asks what to do with it.
-ABOUTME: The entry can be registered, edited or cancelled.
+ABOUTME: Shows the time entries of a day before they go to MoneyMonk and asks what to do with them.
+ABOUTME: They can be registered, edited or cancelled, all together.
 """
 
 from dataclasses import dataclass, replace
@@ -28,17 +28,22 @@ class TimeEntry:
     description: str
 
 
-def confirm_entry(entry: TimeEntry, today: date) -> TimeEntry | None:
-    """Return the entry to register, with any edits, or None when it is cancelled."""
+def confirm_entries(entries: list[TimeEntry], today: date) -> list[TimeEntry] | None:
+    """Return the entries to register, with any edits, or None when they are cancelled."""
     try:
         while True:
-            _show(entry, today)
+            _show(entries, today)
             answer = _ask_yes_edit_no()
             if answer == "y":
-                return entry
+                return entries
             if answer == "n":
                 return None
-            entry = _edit(entry)
+            edited = []
+            for entry in entries:
+                if len(entries) > 1:
+                    console.print(Text(f"{entry.customer} ({entry.project})", style="cyan"))
+                edited.append(_edit(entry))
+            entries = edited
     except (KeyboardInterrupt, EOFError):
         return None
 
@@ -59,16 +64,20 @@ def describe_date(day: date, today: date) -> str:
     return f"{day:%A} {day.day} {day:%B %Y} ({distance})"
 
 
-def _show(entry: TimeEntry, today: date) -> None:
+def _show(entries: list[TimeEntry], today: date) -> None:
     # Text instead of str, so that brackets in a description are not taken as markup.
     rows = Table.grid(padding=(0, 2))
     rows.add_column(style="cyan")
     rows.add_column()
-    rows.add_row("Date", Text(describe_date(entry.date, today), style="bold"))
-    rows.add_row("Hours", Text(f"{entry.hours:g}", style="bold"))
-    rows.add_row("Customer", Text(f"{entry.customer} ({entry.project})"))
-    rows.add_row("Description", Text(entry.description))
-    console.print(Panel(rows, title="Register this?", border_style="cyan"))
+    rows.add_row("Date", Text(describe_date(entries[0].date, today), style="bold"))
+    for entry in entries:
+        if len(entries) > 1:
+            rows.add_row()
+        rows.add_row("Hours", Text(f"{entry.hours:g}", style="bold"))
+        rows.add_row("Customer", Text(f"{entry.customer} ({entry.project})"))
+        rows.add_row("Description", Text(entry.description))
+    title = "Register this?" if len(entries) == 1 else f"Register these {len(entries)} entries?"
+    console.print(Panel(rows, title=title, border_style="cyan"))
 
 
 def _ask_yes_edit_no() -> str:
